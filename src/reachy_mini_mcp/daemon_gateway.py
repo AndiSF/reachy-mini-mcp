@@ -6,6 +6,7 @@ from contextlib import suppress
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 import httpx
 from .config import Settings
 
@@ -16,6 +17,16 @@ RESTART_PATH = "/api/daemon/restart"
 UPLOAD_SOUND_PATH = "/api/media/sounds/upload"
 PLAY_SOUND_PATH = "/api/media/play_sound"
 STOP_SOUND_PATH = "/api/media/stop_sound"
+EMOTIONS_DATASET = "pollen-robotics/reachy-mini-emotions-library"
+LIST_EMOTIONS_PATH = f"/api/move/recorded-move-datasets/list/{EMOTIONS_DATASET}"
+PLAY_EMOTION_PATH = f"/api/move/play/recorded-move-dataset/{EMOTIONS_DATASET}"
+RUNNING_MOVES_PATH = "/api/move/running"
+STOP_MOVE_PATH = "/api/move/stop"
+# These recordings start in the sleep pose. The daemon starts a move without a
+# transition, so an awake robot would jump into it.
+SLEEP_POSE_MOVES = frozenset(
+    {"mini-deep-sleep", "toc-toc-toc", "waiting", "wake-mini-up"}
+)
 ALLOWED_SOUND_EXTENSIONS = frozenset(
     {".wav", ".mp3", ".ogg", ".oga", ".opus", ".flac", ".m4a", ".aac"}
 )
@@ -24,6 +35,10 @@ MAX_SOUND_UPLOAD_BYTES = 25 * 1024 * 1024
 
 class DaemonUnreachableError(Exception):
     pass
+
+
+class DaemonTimeoutError(DaemonUnreachableError):
+    """The request was sent, but no response arrived in time."""
 
 
 class DaemonResponseError(Exception):
@@ -111,6 +126,38 @@ class DaemonGateway:
         payload = await self._request("POST", STOP_SOUND_PATH)
         _validate_audio_response(payload)
 
+    async def list_emotions(self) -> list[str]:
+        """Return playable names; the first call makes the daemon download them."""
+        payload = await self._request_json("GET", LIST_EMOTIONS_PATH)
+        if not isinstance(payload, list) or not all(
+            isinstance(name, str) and name for name in payload
+        ):
+            raise DaemonPayloadError("Daemon response is not a list of move names")
+        return sorted(set(payload) - SLEEP_POSE_MOVES)
+
+    async def play_emotion(self, emotion: str) -> str:
+        """Return the move ID, which the daemon issues even for an ignored move."""
+        payload = await self._request(
+            "POST", f"{PLAY_EMOTION_PATH}/{quote(emotion, safe='')}"
+        )
+        move_id = payload.get("uuid")
+        if not isinstance(move_id, str) or not move_id.strip():
+            raise DaemonPayloadError("Daemon response has no valid move uuid")
+        return move_id
+
+    async def get_running_move_ids(self) -> set[str]:
+        payload = await self._request_json("GET", RUNNING_MOVES_PATH)
+        if not isinstance(payload, list) or not all(
+            isinstance(move, dict) and isinstance(move.get("uuid"), str)
+            for move in payload
+        ):
+            raise DaemonPayloadError("Daemon response is not a list of running moves")
+        return {move["uuid"] for move in payload}
+
+    async def stop_move(self, move_id: str) -> None:
+        """Stop the motion only; the daemon keeps playing the move's sound."""
+        await self._request("POST", STOP_MOVE_PATH, json={"uuid": move_id})
+
     async def _submit_command(
         self, path: str, *, params: dict[str, bool] | None = None
     ) -> str:
@@ -129,6 +176,22 @@ class DaemonGateway:
         json: dict[str, str] | None = None,
         files: dict[str, tuple[str, bytes, str]] | None = None,
     ) -> dict[str, Any]:
+        payload = await self._request_json(
+            method, path, params=params, json=json, files=files
+        )
+        if not isinstance(payload, dict):
+            raise DaemonPayloadError("Daemon response is not a JSON object")
+        return payload
+
+    async def _request_json(
+        self,
+        method: Literal["GET", "POST"],
+        path: str,
+        *,
+        params: dict[str, bool] | None = None,
+        json: dict[str, str] | None = None,
+        files: dict[str, tuple[str, bytes, str]] | None = None,
+    ) -> object:
         async with httpx.AsyncClient(
             base_url=self._settings.base_url,
             timeout=self._settings.timeout_seconds,
@@ -137,6 +200,10 @@ class DaemonGateway:
                 response = await client.request(
                     method, path, params=params, json=json, files=files
                 )
+            except httpx.ReadTimeout as exc:
+                raise DaemonTimeoutError(
+                    f"Daemon request failed ({type(exc).__name__})"
+                ) from exc
             except httpx.RequestError as exc:
                 raise DaemonUnreachableError(
                     f"Daemon request failed ({type(exc).__name__})"
@@ -146,10 +213,10 @@ class DaemonGateway:
                 response.raise_for_status()
             except httpx.HTTPStatusError as exc:
                 backend_not_running = False
-                if response.status_code == HTTPStatus.SERVICE_UNAVAILABLE and path in {
-                    PLAY_SOUND_PATH,
-                    STOP_SOUND_PATH,
-                }:
+                if response.status_code == HTTPStatus.SERVICE_UNAVAILABLE and (
+                    path in {PLAY_SOUND_PATH, STOP_SOUND_PATH}
+                    or path.startswith(PLAY_EMOTION_PATH)
+                ):
                     with suppress(ValueError):
                         backend_not_running = response.json() == {
                             "detail": "Backend not running"
@@ -159,9 +226,6 @@ class DaemonGateway:
                 ) from exc
 
             try:
-                payload = response.json()
+                return response.json()
             except ValueError as exc:
                 raise DaemonPayloadError("Daemon response is not valid JSON") from exc
-            if not isinstance(payload, dict):
-                raise DaemonPayloadError("Daemon response is not a JSON object")
-            return payload

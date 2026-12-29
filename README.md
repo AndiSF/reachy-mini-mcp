@@ -9,7 +9,7 @@ Python SDK is deliberately not a dependency.
 
 ## Status
 
-Early work in progress. Seven tools are implemented:
+Early work in progress. Ten tools are implemented:
 
 | Tool                | Purpose                                                    |
 | ------------------- | ---------------------------------------------------------- |
@@ -20,11 +20,15 @@ Early work in progress. Seven tools are implemented:
 | `upload_sound` | Upload an audio file from the MCP host to temporary daemon storage |
 | `play_sound` | Request sound-file playback through the robot speaker |
 | `stop_sound` | Request stopping sound-file playback |
+| `list_emotions` | List the names of the available recorded emotions |
+| `play_emotion` | Express an emotion through a recorded motion, usually with sound |
+| `stop_emotion` | Stop a running emotion, both motion and sound |
 
 ## Requirements
 
 - Python 3.12
-- A running Reachy Mini daemon (tested against v1.9.0), reachable over HTTP
+- A running Reachy Mini daemon (tested against v1.9.0 and v1.16.0;
+  the emotion tools against v1.16.0 only), reachable over HTTP
 - [uv](https://docs.astral.sh/uv/) for dependency management
 
 ## Installation
@@ -280,6 +284,71 @@ perform hardware actions:
 4. Upload and play a longer clip; verify `stop_sound` interrupts it.
 5. With the backend stopped, verify `play_sound` returns a clear
    `Backend not running` error and leaves the backend stopped.
+
+### Emotions: `list_emotions`, `play_emotion`, `stop_emotion`
+
+These tools play recorded moves from the
+[`pollen-robotics/reachy-mini-emotions-library`](https://huggingface.co/datasets/pollen-robotics/reachy-mini-emotions-library)
+dataset. A move takes about 2 to 20 seconds, and most have their own sound.
+
+| Tool | Endpoint | Required arguments |
+| ---- | -------- | ------------------ |
+| `list_emotions` | `GET /api/move/recorded-move-datasets/list/{dataset}` | None |
+| `play_emotion` | `POST /api/move/play/recorded-move-dataset/{dataset}/{move}` | `emotion: str`, a name from `list_emotions` |
+| `stop_emotion` | `POST /api/move/stop`, then `POST /api/media/stop_sound` | `move_id: str`, returned by `play_emotion` |
+
+`list_emotions` returns `emotions` (`list[str] | null`, sorted) and `error`
+(`str | null`). It also works while the robot sleeps. The REST API provides names
+only, no descriptions. Four recordings are left out and cannot be played:
+`mini-deep-sleep`, `toc-toc-toc`, `waiting` and `wake-mini-up` start in the sleep
+pose, so an awake robot would jump into it.
+
+`play_emotion` returns:
+
+| Field | Type | Meaning |
+| ----- | ---- | ------- |
+| `accepted` | `bool \| null` | `true`: the emotion is running; `false`: it was not started; `null`: could not be determined |
+| `move_id` | `str \| null` | ID for `stop_emotion`; can also be set when `accepted` is `null` |
+| `error` | `str \| null` | Reason for the rejection or the uncertain outcome |
+
+`stop_emotion` returns `accepted` and `error` with the same meaning as `stop_sound`.
+
+```text
+play_emotion({"emotion": "cheerful1"})
+-> {"accepted": true, "move_id": "e89e9cb7-10be-4d19-8569-1809d6e0cd31", "error": null}
+
+stop_emotion({"move_id": "e89e9cb7-10be-4d19-8569-1809d6e0cd31"})
+-> {"accepted": true, "error": null}
+```
+
+Behavior to know about:
+
+- **The robot must be awake.** With the backend running but the motors off, the
+  daemon would accept an emotion and play only its sound. `play_emotion` checks
+  the motors and rejects the call instead. It never wakes the robot.
+- **One move at a time.** The daemon ignores a move while another one is running,
+  yet still returns an ID for it. `play_emotion` therefore looks the ID up in
+  `GET /api/move/running` and reports an ignored move as `accepted: false`.
+  Emotions are not queued.
+- **One sound at a time.** An emotion's sound cuts off speech from `play_sound`,
+  and the other way round. To combine them, start the emotion first.
+- **Stopping.** Stopping a move leaves its sound playing, so `stop_emotion` also
+  stops the sound. That ends any other sound file playing at that moment. The
+  robot holds the pose it has reached. If the emotion has already finished,
+  `accepted` is `false` and the sound is left alone.
+- **Abrupt starts.** The daemon starts a move without a transition, so an emotion
+  can begin with a jerk, most noticeably after `stop_emotion`.
+
+On first use the daemon downloads the library from Hugging Face. This took about
+11 seconds in a test, longer than the default `REACHY_MINI_TIMEOUT`, and the daemon
+answers no other request meanwhile, including `get_daemon_status`. The first
+call then reports a timeout; the download continues and a later call succeeds.
+Trying again is safe, because `play_emotion` lists the library before it plays
+anything. To avoid the wait, start the daemon with `--preload-datasets`.
+
+`play_emotion` sends up to four requests and `stop_emotion` up to three, one after
+the other, each with its own timeout. The first timeout ends the call. As with the
+other commands, nothing is retried automatically.
 
 ## Development
 

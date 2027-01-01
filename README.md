@@ -9,7 +9,7 @@ Python SDK is deliberately not a dependency.
 
 ## Status
 
-Early work in progress. Ten tools are implemented:
+Early work in progress. Thirteen tools are implemented:
 
 | Tool                | Purpose                                                    |
 | ------------------- | ---------------------------------------------------------- |
@@ -23,12 +23,15 @@ Early work in progress. Ten tools are implemented:
 | `list_emotions` | List the names of the available recorded emotions |
 | `play_emotion` | Express an emotion through a recorded motion, usually with sound |
 | `stop_emotion` | Stop a running emotion, both motion and sound |
+| `start_face_tracking` | Make the head follow a face seen by the camera |
+| `stop_face_tracking` | Stop following faces and hold the current head pose |
+| `get_face_tracking_status` | Report whether tracking runs and a face is visible |
 
 ## Requirements
 
 - Python 3.12
 - A running Reachy Mini daemon (tested against v1.9.0 and v1.16.0;
-  the emotion tools against v1.16.0 only), reachable over HTTP
+  the emotion and face tracking tools against v1.16.0 only), reachable over HTTP
 - [uv](https://docs.astral.sh/uv/) for dependency management
 
 ## Installation
@@ -349,6 +352,60 @@ anything. To avoid the wait, start the daemon with `--preload-datasets`.
 `play_emotion` sends up to four requests and `stop_emotion` up to three, one after
 the other, each with its own timeout. The first timeout ends the call. As with the
 other commands, nothing is retried automatically.
+
+### Face tracking: `start_face_tracking`, `stop_face_tracking`, `get_face_tracking_status`
+
+The daemon detects faces in the camera image and turns the head toward one of
+them, preferably the nearest. Detection runs locally in the daemon. It finds faces
+but does not identify people.
+
+| Tool | Endpoint | Required arguments |
+| ---- | -------- | ------------------ |
+| `start_face_tracking` | `POST /api/media/tracking/enable`, then `GET /api/media/tracking/face` | None |
+| `stop_face_tracking` | `POST /api/move/set_target`, then `POST /api/media/tracking/disable` | None |
+| `get_face_tracking_status` | `GET /api/media/tracking/face` | None |
+
+`start_face_tracking` and `stop_face_tracking` return:
+
+| Field | Type | Meaning |
+| ----- | ---- | ------- |
+| `accepted` | `bool \| null` | `true`: tracking is on or off as requested; `false`: the request was rejected or tracking could not run; `null`: could not be determined |
+| `error` | `str \| null` | Reason for the rejection or the uncertain outcome |
+
+`get_face_tracking_status` returns:
+
+| Field | Type | Meaning |
+| ----- | ---- | ------- |
+| `is_tracking` | `bool \| null` | Camera images are being analyzed; `null` if the lookup failed |
+| `is_face_visible` | `bool \| null` | The latest image shows a face; always `false` while tracking is off |
+| `error` | `str \| null` | Reason for a failed lookup |
+
+Behavior to know about:
+
+- **The robot must be awake.** `start_face_tracking` checks the motors like
+  `play_emotion` and never wakes the robot. Putting it to sleep turns tracking off.
+- **Camera check.** The daemon reports tracking as enabled even if no camera image
+  reaches it. `start_face_tracking` therefore waits up to about 3 seconds for an
+  analyzed image. If none arrives, it turns tracking off again and returns
+  `accepted: false`. `accepted: true` does not mean that a face is visible.
+- **Lost faces.** About 2 seconds after losing a face, the head returns to the
+  center. Only the head turns, not the body.
+- **Emotions.** Tracking takes precedence over the head motion of an emotion, so
+  only the antennas and the body play it. Stop tracking first to show it fully.
+- **Smooth stop.** On its own, the daemon would jerk the head back to the last
+  commanded pose. `stop_face_tracking` first commands the current pose, so the head
+  stays where it is. This is not possible during an emotion.
+
+On first use the daemon downloads the detection model from Hugging Face. The first
+call can then fail the camera check; wait about 15 seconds and try again.
+
+#### No camera images on macOS
+
+With GStreamer 1.28.10 on macOS, the daemon drops every image on its way to the
+face tracker and leaks several gigabytes of memory meanwhile
+([pollen-robotics/reachy_mini#1686](https://github.com/pollen-robotics/reachy_mini/issues/1686)).
+Pinning all `gstreamer-*` packages in the daemon's environment to 1.28.9 fixed
+this with daemon v1.16.0.
 
 ## Development
 

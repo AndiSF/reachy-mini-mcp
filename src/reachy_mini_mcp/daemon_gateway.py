@@ -3,6 +3,7 @@ import asyncio
 import os
 import stat
 from contextlib import suppress
+from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Literal
@@ -22,6 +23,11 @@ LIST_EMOTIONS_PATH = f"/api/move/recorded-move-datasets/list/{EMOTIONS_DATASET}"
 PLAY_EMOTION_PATH = f"/api/move/play/recorded-move-dataset/{EMOTIONS_DATASET}"
 RUNNING_MOVES_PATH = "/api/move/running"
 STOP_MOVE_PATH = "/api/move/stop"
+HEAD_POSE_PATH = "/api/state/present_head_pose"
+SET_TARGET_PATH = "/api/move/set_target"
+START_TRACKING_PATH = "/api/media/tracking/enable"
+STOP_TRACKING_PATH = "/api/media/tracking/disable"
+TRACKED_FACE_PATH = "/api/media/tracking/face"
 # These recordings start in the sleep pose. The daemon starts a move without a
 # transition, so an awake robot would jump into it.
 SLEEP_POSE_MOVES = frozenset(
@@ -31,6 +37,30 @@ ALLOWED_SOUND_EXTENSIONS = frozenset(
     {".wav", ".mp3", ".ogg", ".oga", ".opus", ".flac", ".m4a", ".aac"}
 )
 MAX_SOUND_UPLOAD_BYTES = 25 * 1024 * 1024
+
+
+# These endpoints answer 503 "Backend not running" before they change anything.
+BACKEND_CHECKED_PATHS = frozenset(
+    {
+        PLAY_SOUND_PATH,
+        STOP_SOUND_PATH,
+        START_TRACKING_PATH,
+        STOP_TRACKING_PATH,
+        TRACKED_FACE_PATH,
+    }
+)
+
+
+@dataclass(frozen=True)
+class TrackedFace:
+    """The face tracker's latest observation.
+
+    observed_at is a daemon-side clock reading. It is None while no camera image
+    has been analyzed, which includes tracking being off.
+    """
+
+    is_detected: bool
+    observed_at: float | None
 
 
 class DaemonUnreachableError(Exception):
@@ -158,6 +188,35 @@ class DaemonGateway:
         """Stop the motion only; the daemon keeps playing the move's sound."""
         await self._request("POST", STOP_MOVE_PATH, json={"uuid": move_id})
 
+    async def start_face_tracking(self) -> bool:
+        """Return False if the daemon has no camera to track with."""
+        return await self._switch_face_tracking(START_TRACKING_PATH)
+
+    async def stop_face_tracking(self) -> None:
+        """Turn tracking off; the head jumps to the last commanded pose."""
+        if await self._switch_face_tracking(STOP_TRACKING_PATH):
+            raise DaemonPayloadError("Daemon reports that face tracking is still on")
+
+    async def get_tracked_face(self) -> TrackedFace:
+        face = (await self._request("GET", TRACKED_FACE_PATH)).get("face_target")
+        if not isinstance(face, dict) or not isinstance(face.get("detected"), bool):
+            raise DaemonPayloadError("Daemon response has no valid face_target")
+        observed_at = face.get("ts")
+        if observed_at is not None and not isinstance(observed_at, (int, float)):
+            raise DaemonPayloadError("Daemon response has no valid face_target")
+        return TrackedFace(is_detected=face["detected"], observed_at=observed_at)
+
+    async def hold_head_pose(self) -> None:
+        """Command the pose the head is in; the daemon ignores this during a move."""
+        pose = await self._request("GET", HEAD_POSE_PATH)
+        await self._request("POST", SET_TARGET_PATH, json={"target_head_pose": pose})
+
+    async def _switch_face_tracking(self, path: str) -> bool:
+        is_enabled = (await self._request("POST", path)).get("enabled")
+        if not isinstance(is_enabled, bool):
+            raise DaemonPayloadError("Daemon tracking response has no valid enabled")
+        return is_enabled
+
     async def _submit_command(
         self, path: str, *, params: dict[str, bool] | None = None
     ) -> str:
@@ -173,7 +232,7 @@ class DaemonGateway:
         path: str,
         *,
         params: dict[str, bool] | None = None,
-        json: dict[str, str] | None = None,
+        json: dict[str, Any] | None = None,
         files: dict[str, tuple[str, bytes, str]] | None = None,
     ) -> dict[str, Any]:
         payload = await self._request_json(
@@ -189,7 +248,7 @@ class DaemonGateway:
         path: str,
         *,
         params: dict[str, bool] | None = None,
-        json: dict[str, str] | None = None,
+        json: dict[str, Any] | None = None,
         files: dict[str, tuple[str, bytes, str]] | None = None,
     ) -> object:
         async with httpx.AsyncClient(
@@ -214,8 +273,7 @@ class DaemonGateway:
             except httpx.HTTPStatusError as exc:
                 backend_not_running = False
                 if response.status_code == HTTPStatus.SERVICE_UNAVAILABLE and (
-                    path in {PLAY_SOUND_PATH, STOP_SOUND_PATH}
-                    or path.startswith(PLAY_EMOTION_PATH)
+                    path in BACKEND_CHECKED_PATHS or path.startswith(PLAY_EMOTION_PATH)
                 ):
                     with suppress(ValueError):
                         backend_not_running = response.json() == {

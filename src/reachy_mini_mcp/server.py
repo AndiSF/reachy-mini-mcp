@@ -1,5 +1,7 @@
 from __future__ import annotations
+import asyncio
 from collections.abc import Awaitable
+from contextlib import suppress
 from http import HTTPStatus
 from typing import Any, TypedDict
 from mcp.server.mcpserver import MCPServer
@@ -17,6 +19,9 @@ from .daemon_gateway import (
 
 READY_STATE = "running"
 MOTORS_ENABLED = "enabled"
+# The tracker analyzes about ten images per second once it runs.
+CAMERA_CHECK_ATTEMPTS = 12
+CAMERA_CHECK_INTERVAL_SECONDS = 0.25
 DAEMON_ERRORS = (DaemonResponseError, DaemonUnreachableError, DaemonPayloadError)
 
 
@@ -63,6 +68,17 @@ class EmotionPlayResult(TypedDict):
 
 class EmotionStopResult(TypedDict):
     accepted: bool | None
+    error: str | None
+
+
+class FaceTrackingActionResult(TypedDict):
+    accepted: bool | None
+    error: str | None
+
+
+class FaceTrackingStatusResult(TypedDict):
+    is_tracking: bool | None
+    is_face_visible: bool | None
     error: str | None
 
 
@@ -206,6 +222,83 @@ async def _stop_emotion(gateway: DaemonGateway, move_id: str) -> EmotionStopResu
             "error": "The motion was stopped, but stopping its sound could not be "
             f"confirmed: {_describe_daemon_error(exc)}. Use stop_sound if it is "
             "still audible.",
+        }
+    return {"accepted": True, "error": None}
+
+
+async def _wait_for_camera_images(gateway: DaemonGateway) -> bool:
+    """Check that new observations arrive, since tracking can be on but blind."""
+    first = (await gateway.get_tracked_face()).observed_at
+    for _ in range(CAMERA_CHECK_ATTEMPTS):
+        await asyncio.sleep(CAMERA_CHECK_INTERVAL_SECONDS)
+        latest = (await gateway.get_tracked_face()).observed_at
+        if latest is not None and latest != first:
+            return True
+    return False
+
+
+async def _stop_blind_tracker(gateway: DaemonGateway) -> FaceTrackingActionResult:
+    """Turn off tracking that gets no images.
+
+    It is useless and, with GStreamer 1.28.10 on macOS, makes the daemon leak
+    several gigabytes of memory, so it must not stay on.
+    """
+    error = (
+        "The face tracker received no camera images. On first use the daemon "
+        "downloads the detection model; wait about 15 seconds, then try once more. "
+        "If it fails again, see the README about GStreamer 1.28.10 on macOS."
+    )
+    try:
+        await gateway.stop_face_tracking()
+    except DAEMON_ERRORS as exc:
+        return {
+            "accepted": None,
+            "error": f"{error} Turning it off again could not be confirmed: "
+            f"{_describe_daemon_error(exc)}. Use stop_face_tracking.",
+        }
+    return {"accepted": False, "error": f"{error} Face tracking is off again."}
+
+
+async def _start_face_tracking(gateway: DaemonGateway) -> FaceTrackingActionResult:
+    try:
+        obstacle = _find_motion_obstacle(await gateway.get_status())
+    except DAEMON_ERRORS as exc:
+        obstacle = f"Face tracking was not started: {_describe_daemon_error(exc)}"
+    if obstacle is not None:
+        return {"accepted": False, "error": obstacle}
+
+    try:
+        if not await gateway.start_face_tracking():
+            return {"accepted": False, "error": "The daemon has no camera available."}
+        if await _wait_for_camera_images(gateway):
+            return {"accepted": True, "error": None}
+    except DAEMON_ERRORS as exc:
+        error = _describe_daemon_error(exc)
+        if _is_rejection(exc):
+            return {"accepted": False, "error": error}
+        return {
+            "accepted": None,
+            "error": f"Could not confirm face tracking: {error}. It may be on. "
+            "Check get_face_tracking_status.",
+        }
+    return await _stop_blind_tracker(gateway)
+
+
+async def _stop_face_tracking(gateway: DaemonGateway) -> FaceTrackingActionResult:
+    # Without this the head jumps back to its last commanded pose. Stopping matters
+    # more than a smooth stop, so a failure here must not prevent it.
+    with suppress(*DAEMON_ERRORS):
+        await gateway.hold_head_pose()
+    try:
+        await gateway.stop_face_tracking()
+    except DAEMON_ERRORS as exc:
+        error = _describe_daemon_error(exc)
+        if _is_rejection(exc):
+            return {"accepted": False, "error": error}
+        return {
+            "accepted": None,
+            "error": f"Could not confirm the stop: {error}. The head may still "
+            "follow faces. Stopping again is safe.",
         }
     return {"accepted": True, "error": None}
 
@@ -398,6 +491,8 @@ def create_server(settings: Settings) -> MCPServer:
 
         Use a name from list_emotions. Requires an awake robot and never wakes it.
         Only one move runs at a time; a second one is rejected, not queued.
+        While face tracking is on, the head keeps following the face and only the
+        antennas and body play the emotion.
         Emotions take about 2 to 20 seconds; accepted means started, not finished.
         The robot plays one sound at a time: an emotion's sound cuts off speech
         from play_sound, and the other way round. Keep move_id for stop_emotion.
@@ -414,5 +509,53 @@ def create_server(settings: Settings) -> MCPServer:
         as not accepted and leaves the sound alone.
         """
         return await _stop_emotion(gateway, move_id)
+
+    # Repeating these is harmless, unlike the other commands.
+    tracking_annotations = ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=True
+    )
+
+    @mcp_server.tool(annotations=tracking_annotations)
+    async def start_face_tracking() -> FaceTrackingActionResult:
+        """Make the head follow a face, preferably the nearest, until stopped.
+
+        Requires an awake robot and never wakes it. Takes up to a few seconds,
+        because it confirms that camera images arrive; accepted does not mean that
+        a face is visible. If the face is lost, the head returns to the center
+        after about 2 seconds. Emotions lose their head motion meanwhile; to show
+        one fully, call stop_face_tracking first. Putting the robot to sleep also
+        ends tracking.
+        """
+        return await _start_face_tracking(gateway)
+
+    @mcp_server.tool(annotations=tracking_annotations)
+    async def stop_face_tracking() -> FaceTrackingActionResult:
+        """Stop following faces; the head holds the pose it has reached.
+
+        Safe to call when tracking is already off. During an emotion the head
+        jumps into the emotion's motion instead of holding its pose.
+        """
+        return await _stop_face_tracking(gateway)
+
+    @mcp_server.tool(annotations=ToolAnnotations(read_only_hint=True))
+    async def get_face_tracking_status() -> FaceTrackingStatusResult:
+        """Report whether face tracking runs and whether it sees a face right now.
+
+        is_tracking means that camera images are being analyzed. Faces are only
+        detected while tracking is on. This does not identify the person.
+        """
+        try:
+            face = await gateway.get_tracked_face()
+        except DAEMON_ERRORS as exc:
+            return {
+                "is_tracking": None,
+                "is_face_visible": None,
+                "error": _describe_daemon_error(exc),
+            }
+        return {
+            "is_tracking": face.observed_at is not None,
+            "is_face_visible": face.is_detected,
+            "error": None,
+        }
 
     return mcp_server
